@@ -1,0 +1,134 @@
+# =========================
+# 🔥 IMPORTS
+# =========================
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import *
+from pyspark.sql.types import *
+
+from pyspark.ml.feature import VectorAssembler
+from pyspark.ml.regression import RandomForestRegressor
+
+# =========================
+# 🔥 SPARK SESSION (FINAL FIX)
+# =========================
+spark = SparkSession.builder \
+    .appName("WeatherMedallionDeltaML") \
+    .master("local[*]") \
+    .config("spark.jars.packages",
+        "io.delta:delta-core_2.12:2.4.0,"
+        "org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.0") \
+    .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension") \
+    .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog") \
+    .getOrCreate()
+
+spark.sparkContext.setLogLevel("ERROR")
+
+# =========================
+# 📦 SCHEMA
+# =========================
+schema = StructType([
+    StructField("city", StringType()),
+    StructField("temperature", DoubleType()),
+    StructField("year", IntegerType()),
+    StructField("month", IntegerType()),
+    StructField("day", IntegerType()),
+    StructField("country", StringType())
+])
+
+# =========================
+# 🔌 KAFKA → BRONZE
+# =========================
+kafka_df = spark.readStream \
+    .format("kafka") \
+    .option("kafka.bootstrap.servers", "localhost:9092") \
+    .option("subscribe", "weather-data") \
+    .option("startingOffsets", "earliest") \
+    .load()
+
+bronze_df = kafka_df.selectExpr("CAST(value AS STRING) as raw_data")
+
+# WRITE BRONZE (DELTA)
+bronze_query = bronze_df.writeStream \
+    .format("delta") \
+    .option("path", "/home/vcvz/weather_output/bronze") \
+    .option("checkpointLocation", "/home/vcvz/weather_output/bronze_cp") \
+    .outputMode("append") \
+    .start()
+
+# =========================
+# 🥈 SILVER (CLEAN)
+# =========================
+parsed = bronze_df.select(
+    from_json(col("raw_data"), schema).alias("data")
+).select("data.*")
+
+clean = parsed.filter(col("temperature") != -99)
+
+silver_df = clean.withColumn(
+    "year_month",
+    concat(col("year"), lit("-"), col("month"))
+)
+
+# WRITE SILVER (DELTA)
+silver_query = silver_df.writeStream \
+    .format("delta") \
+    .option("path", "/home/vcvz/weather_output/silver") \
+    .option("checkpointLocation", "/home/vcvz/weather_output/silver_cp") \
+    .outputMode("append") \
+    .start()
+
+# =========================
+# 🥇 GOLD + ML
+# =========================
+agg = silver_df.groupBy("country", "city", "year_month") \
+    .agg(
+        avg("temperature").alias("avg_temp"),
+        max("temperature").alias("max_temp"),
+        min("temperature").alias("min_temp"),
+        count("*").alias("records"),
+        sum(when(col("temperature") > 70, 1).otherwise(0)).alias("hot_days"),
+        sum(when(col("temperature") < 32, 1).otherwise(0)).alias("cold_days")
+    )
+
+def process_batch(batch_df, batch_id):
+
+    if batch_df.count() == 0:
+        return
+
+    # ML Features
+    assembler = VectorAssembler(
+        inputCols=["max_temp", "min_temp", "records", "hot_days", "cold_days"],
+        outputCol="features"
+    )
+
+    data = assembler.transform(batch_df)
+
+    # Random Forest Model
+    rf = RandomForestRegressor(
+        featuresCol="features",
+        labelCol="avg_temp",
+        numTrees=20,
+        maxDepth=5
+    )
+
+    model = rf.fit(data)
+
+    predictions = model.transform(data)
+
+    # SAVE GOLD (DELTA)
+    predictions.write \
+        .format("delta") \
+        .mode("append") \
+        .save("/home/vcvz/weather_output/gold")
+
+# STREAM WRITE
+gold_query = agg.writeStream \
+    .outputMode("update") \
+    .foreachBatch(process_batch) \
+    .option("checkpointLocation", "/home/vcvz/weather_output/gold_cp") \
+    .start()
+
+# =========================
+# ⏳ RUN STREAM
+# =========================
+spark.streams.awaitAnyTermination()
